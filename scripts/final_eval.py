@@ -1,77 +1,92 @@
-import argparse
-import os
-import sys
-import pathlib
-import json
+"""Zero-shot probe datasets (retention is measured here) and class-text embeddings."""
+import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import Dataset
 
-# Add src to path
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "src"))
+from .splits import index_hash
 
-from zerolora.lora import ClipLoRA, load_clip
-from zerolora.probes import class_embeddings, load_probe, ZS_TEST
-from zerolora.final_prompts import CIFAR100_TEMPLATES, FOOD101_TEMPLATES
-from zerolora.frozen_eval import build_transform, load_task
-from zerolora.prompts import prompts_for
-import yaml
+ZS_DEV = ("caltech101", "oxford_pets")
+ZS_TEST = ("cifar100", "food101")
+
+CALTECH_TEMPLATES = [
+    "a photo of a {}.", "a painting of a {}.", "a plastic {}.", "a sculpture of a {}.", "a sketch of a {}.",
+    "a tattoo of a {}.", "a toy {}.", "a rendition of a {}.", "a embroidered {}.", "a cartoon {}.",
+    "a {} in a video game.", "a plushie {}.", "a origami {}.", "art of a {}.", "graffiti of a {}.",
+    "a drawing of a {}.", "a doodle of a {}.", "a photo of the {}.", "a painting of the {}.", "the plastic {}.",
+    "a sculpture of the {}.", "a sketch of the {}.", "a tattoo of the {}.", "the toy {}.",
+    "a rendition of the {}.", "the embroidered {}.", "the cartoon {}.", "the {} in a video game.",
+    "the plushie {}.", "the origami {}.", "art of the {}.", "graffiti of the {}.", "a drawing of the {}.",
+    "a doodle of the {}.",
+]
+PETS_TEMPLATES = ["a photo of a {}, a type of pet."]
+_CALTECH_RENAME = {"Faces": "off-center face", "Faces_easy": "centered face",
+                   "Leopards": "leopard", "Motorbikes": "motorbike"}
+
+
+class _Wrap(Dataset):
+    def __init__(self, base, indices, label_map=None):
+        self.base, self.indices, self.label_map = base, list(indices), label_map
+
+    def __len__(self):
+        return len(self.indices)
+
+    def __getitem__(self, i):
+        img, y = self.base[self.indices[i]]
+        if self.label_map is not None:
+            y = self.label_map[y]
+        return img, y
+
+
+def load_probe(name, root, transform, max_images=2000, seed=1234, unlock_test=False):
+    if name in ZS_TEST and not unlock_test:
+        raise PermissionError(f"{name} is a ZS-TEST probe: locked until the final evaluation.")
+    import torchvision.datasets as D
+    
+    if name == "caltech101":
+        ds = D.Caltech101(root, target_type="category", transform=transform, download=True)
+        cats = [c for c in ds.categories if c != "BACKGROUND_Google"]
+        old2new = {ds.categories.index(c): i for i, c in enumerate(cats)}
+        cand = [i for i, y in enumerate(ds.y) if y in old2new]
+        classnames = [_CALTECH_RENAME.get(c, c.replace("_", " ").lower()) for c in cats]
+        label_map, templates = old2new, CALTECH_TEMPLATES
+        
+    elif name == "oxford_pets":
+        ds = D.OxfordIIITPet(root, split="test", target_types="category", transform=transform, download=True)
+        cand, classnames, label_map, templates = list(range(len(ds))), list(ds.classes), None, PETS_TEMPLATES
+        
+    elif name == "cifar100":
+        ds = D.CIFAR100(root, train=False, transform=transform, download=True)
+        cand = list(range(len(ds)))
+        classnames = list(ds.classes)
+        label_map = None
+        from .final_prompts import CIFAR100_TEMPLATES
+        templates = CIFAR100_TEMPLATES
+        
+    elif name == "food101":
+        ds = D.Food101(root, split="test", transform=transform, download=True)
+        cand = list(range(len(ds)))
+        classnames = [c.replace("_", " ") for c in ds.classes]
+        label_map = None
+        from .final_prompts import FOOD101_TEMPLATES
+        templates = FOOD101_TEMPLATES
+        
+    else:
+        raise KeyError(f"unknown probe {name}")
+        
+    if max_images and max_images < len(cand):
+        sel = np.sort(np.random.RandomState(seed).choice(len(cand), max_images, replace=False))
+        cand = [cand[i] for i in sel]
+        
+    return {"name": name, "dataset": _Wrap(ds, cand, label_map), "classnames": classnames,
+            "templates": templates, "n": len(cand), "hash": index_hash(cand)}
+
 
 @torch.no_grad()
-def evaluate(model, loader, class_text, device):
-    correct = n = 0
-    for x, y in loader:
-        pred = model.logits(model.encode_image(x.to(device)), class_text).argmax(-1).cpu()
-        correct += int((pred == y).sum())
-        n += len(y)
-    return correct / max(n, 1)
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--config", default="configs/protocol_v1.yaml")
-    ap.add_argument("--root", default="data")
-    ap.add_argument("--adapter-path", required=True, help="Path to adapter.pt")
-    ap.add_argument("--rank", type=int, default=16)
-    ap.add_argument("--alpha", type=float, default=None)
-    ap.add_argument("--task", default="dtd")
-    args = ap.parse_args()
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    cfg_y = yaml.safe_load(open(args.config))
-    tf = build_transform(cfg_y["preprocessing"])
-
-    print("Loading model...")
-    clip, tok, _ = load_clip(cfg_y["base_model"]["hf_id"], cfg_y["base_model"].get("revision"), device)
-    model = ClipLoRA(clip, rank=args.rank, alpha=args.alpha or 2*args.rank).to(device)
-    
-    print(f"Loading adapter from {args.adapter_path}...")
-    st = torch.load(args.adapter_path, map_location=device)
-    model.load_adapter_state(st)
-    model.eval()
-
-    # 1. Test Set (DTD)
-    print(f"Evaluating {args.task} test set...")
-    datasets, classnames, hashes, sizes = load_task(args.task, cfg_y, args.root, tf)
-    mode = cfg_y["prompts"]["mode_primary"]
-    task_ct = class_embeddings(model, tok, classnames, lambda c: prompts_for(args.task, c, mode), device)
-    test_loader = DataLoader(datasets["test"], batch_size=256, num_workers=2)
-    test_acc = evaluate(model, test_loader, task_ct, device)
-    print(f"{args.task} Test Accuracy: {test_acc:.4f}")
-
-    # 2. Locked ZS-Test Probes
-    prompt_map = {"cifar100": CIFAR100_TEMPLATES, "food101": FOOD101_TEMPLATES}
-    results = {"task_test_acc": test_acc, "zs_test": {}}
-    
-    for name in ZS_TEST:
-        print(f"Evaluating locked probe: {name}...")
-        p = load_probe(name, args.root, tf, max_images=0, unlock_test=True) 
-        templates = prompt_map[name]
-        ct = class_embeddings(model, tok, p["classnames"], lambda c: [t.format(c) for t in templates], device)
-        loader = DataLoader(p["dataset"], batch_size=256, num_workers=2)
-        acc = evaluate(model, loader, ct, device)
-        results["zs_test"][name] = acc
-        print(f"{name}: {acc:.4f}")
-
-    print("\nFinal Results:", json.dumps(results, indent=2))
-
-if __name__ == "__main__":
-    main()
+def class_embeddings(model, tokenizer, classnames, prompts_fn, device):
+    out = []
+    for c in classnames:
+        ids = tokenizer(prompts_fn(c), padding="max_length", max_length=77, truncation=True, return_tensors="pt")
+        e = model.encode_text(ids["input_ids"].to(device), ids["attention_mask"].to(device))
+        e = e.mean(0)
+        out.append(e / e.norm())
+    return torch.stack(out)
